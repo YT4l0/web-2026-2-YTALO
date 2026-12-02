@@ -1,4 +1,4 @@
-import React, {
+﻿import React, {
   createContext,
   useCallback,
   useContext,
@@ -9,6 +9,7 @@ import React, {
 } from 'react';
 import { useAuth } from './AuthContext';
 import { useConversationWebSocket } from '../hooks/useConversationWebSocket';
+import { useConversationPolling } from '../hooks/useConversationPolling';
 import {
   ConversationApiError,
   listConversationsWithSummary,
@@ -62,6 +63,8 @@ export const ConversationsProvider: React.FC<{ children: React.ReactNode }> = ({
   const activeConversationIdRef = useRef<string | null>(null);
   const prevSocketStatusRef = useRef<ConversationSocketStatus>('disabled');
   const isMountedRef = useRef<boolean>(true);
+  // Controla se o primeiro carregamento ja ocorreu (polling silencioso nao exibe spinner)
+  const hasLoadedOnceRef = useRef<boolean>(false);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -100,23 +103,31 @@ export const ConversationsProvider: React.FC<{ children: React.ReactNode }> = ({
       return;
     }
 
-    setIsLoadingConversations(true);
+    // Spinner visivel apenas no primeiro carregamento; os seguintes sao silenciosos
+    const isFirst = !hasLoadedOnceRef.current;
+    if (isFirst) {
+      setIsLoadingConversations(true);
+    }
     setConversationsError(null);
 
     try {
       const { items, totalUnreadCount: summaryUnread } = await listConversationsWithSummary();
       if (!isMountedRef.current) return;
 
+      hasLoadedOnceRef.current = true;
       const sorted = sortConversationsByRecent(items);
       setConversations(sorted);
       setTotalUnreadOverride(summaryUnread);
     } catch (err) {
       if (!isMountedRef.current) return;
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Não foi possível carregar suas conversas. Tente novamente.';
-      setConversationsError(msg);
+      // Falha silenciosa no polling: preserva a ultima lista valida, sem piscar erro
+      if (isFirst) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Nao foi possivel carregar suas conversas. Tente novamente.';
+        setConversationsError(msg);
+      }
     } finally {
       if (isMountedRef.current) {
         setIsLoadingConversations(false);
@@ -143,14 +154,14 @@ export const ConversationsProvider: React.FC<{ children: React.ReactNode }> = ({
         }
       } catch (err) {
         if (err instanceof ConversationApiError && (err.status === 401 || err.status === 403)) {
-          console.error('[ConversationsContext] Erro de autenticação ao marcar leitura:', err.message);
+          console.error('[ConversationsContext] Erro de autenticacao ao marcar leitura:', err.message);
           if (isMountedRef.current) {
             setConversationsError(err.message);
           }
           return;
         }
         console.warn(
-          '[ConversationsContext] PATCH /conversations/{id}/read indisponível no momento; leitura mantida localmente.',
+          '[ConversationsContext] PATCH /conversations/{id}/read indisponivel no momento; leitura mantida localmente.',
           err instanceof Error ? err.message : err
         );
       }
@@ -302,10 +313,23 @@ export const ConversationsProvider: React.FC<{ children: React.ReactNode }> = ({
     onEvent: handleSocketEvent,
   });
 
+  // Polling de lista: 5 s quando WebSocket nao esta conectado
+  const listPollingEnabled =
+    !isAuthLoading && isAuthenticated && Boolean(userId) && socketStatus !== 'connected';
+
+  useConversationPolling({
+    enabled: listPollingEnabled,
+    intervalMs: 5000,
+    onPoll: refreshConversations,
+    immediate: false, // carregamento inicial feito pelo useEffect abaixo
+  });
+
+  // Carregamento inicial e reset no logout
   useEffect(() => {
     if (isAuthLoading) return;
 
     if (!isAuthenticated || !userId) {
+      hasLoadedOnceRef.current = false;
       seenMessageIdsRef.current.clear();
       activeConversationIdRef.current = null;
       const timer = setTimeout(() => {
@@ -325,6 +349,7 @@ export const ConversationsProvider: React.FC<{ children: React.ReactNode }> = ({
     return () => clearTimeout(timer);
   }, [isAuthLoading, isAuthenticated, userId, refreshConversations]);
 
+  // Reconexao do WebSocket: re-sincroniza lista
   useEffect(() => {
     const prev = prevSocketStatusRef.current;
     prevSocketStatusRef.current = socketStatus;
@@ -342,11 +367,12 @@ export const ConversationsProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   }, [socketStatus, isAuthenticated, userId, refreshConversations]);
 
+  // Visibilidade: apenas para o WebSocket conectado (polling ja trata)
   useEffect(() => {
     if (!isAuthenticated || !userId) return;
 
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState === 'visible' && socketStatus === 'connected') {
         void refreshConversations();
       }
     };
@@ -355,7 +381,7 @@ export const ConversationsProvider: React.FC<{ children: React.ReactNode }> = ({
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [isAuthenticated, userId, refreshConversations]);
+  }, [isAuthenticated, userId, socketStatus, refreshConversations]);
 
   const value = useMemo<ConversationsContextValue>(
     () => ({

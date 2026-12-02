@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+﻿import React, { useState, useEffect } from 'react';
 import type { ScreenType, Vehicle } from '../../types/vehicle';
 import { noSqlFindAllVehicles, documentToVehicle } from '../../services/noSqlVehicleService';
 import { getActiveSession } from '../../services/noSqlAuthService';
@@ -152,22 +152,37 @@ export const SellerProfileScreen: React.FC<SellerProfileScreenProps> = ({
         console.warn('API Gateway indisponível ou offline, salvando localmente:', networkErr);
       }
 
-      // Se a API ainda não estiver no ar ou em mock, usa o preview da foto
+      // Se a API não está no ar, photoPreview contém um data:image base64 (centenas de KB).
+      // Nunca salvar base64 no localStorage — causa QuotaExceededError.
+      // O base64 fica só em memória para exibição nesta sessão.
+      const photoIsBase64 =
+        typeof photoPreview === 'string' && photoPreview.startsWith('data:');
       if (!uploadedPhotoUrl && photoPreview) {
         uploadedPhotoUrl = photoPreview;
       }
 
-      const newProfile: CustomProfileData = {
+      // Perfil para persistência: photoUrl só recebe base64 se vier da API (URL real)
+      const profileToSave: CustomProfileData = {
         name: editName.trim() || effectiveUser.name,
         phone: editPhone.trim(),
         city: editCity.trim(),
-        photoUrl: uploadedPhotoUrl,
+        photoUrl:
+          photoIsBase64 && uploadedPhotoUrl === photoPreview
+            ? customProfile?.photoUrl  // mantém a URL anterior gravada
+            : uploadedPhotoUrl,
       };
 
-      setCustomProfile(newProfile);
-      localStorage.setItem(`motorlocal_profile_${effectiveUser._id}`, JSON.stringify(newProfile));
-      if (effectiveUser.email) {
-        localStorage.setItem(`motorlocal_profile_${effectiveUser.email}`, JSON.stringify(newProfile));
+      // Perfil em memória pode conter o base64 temporário para exibição imediata
+      setCustomProfile({ ...profileToSave, photoUrl: uploadedPhotoUrl });
+      try {
+        localStorage.setItem(`motorlocal_profile_${effectiveUser._id}`, JSON.stringify(profileToSave));
+        if (effectiveUser.email) {
+          localStorage.setItem(`motorlocal_profile_${effectiveUser.email}`, JSON.stringify(profileToSave));
+        }
+      } catch (storageErr) {
+        // Quota excedido: perfil salvo apenas em memória nesta sessão.
+        // A foto será persistida quando a rota PUT /profile estiver disponível.
+        console.warn('[SellerProfile] localStorage quota: salvo só em memória.', storageErr);
       }
       window.dispatchEvent(new CustomEvent('profileUpdated'));
       setSaveStatus({ type: 'success', message: 'Perfil e foto atualizados com sucesso!' });
@@ -1050,7 +1065,7 @@ export const SellerProfileScreen: React.FC<SellerProfileScreenProps> = ({
                         <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
                         <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
                       </svg>
-                      <span>Salvando no S3 / DynamoDB...</span>
+                      <span>Salvando...</span>
                     </>
                   ) : (
                     'Salvar Alterações'

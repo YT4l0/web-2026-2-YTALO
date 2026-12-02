@@ -13,6 +13,14 @@ Parameters:
   ExistingLambdaRoleArn:
     Type: String
     Description: ARN da LabRole ou de outra role permitida pelo Learner Lab
+  CreateWebSocketIamPolicy:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Defina como true apenas fora do Learner Lab se desejar criar a policy inline na role
+
+Conditions:
+  ShouldCreateWebSocketIamPolicy: !Equals [!Ref CreateWebSocketIamPolicy, 'true']
 
 Resources:
   VehiclesTable:
@@ -217,6 +225,9 @@ Resources:
           VEHICLES_BUCKET_NAME: !Ref VehiclePhotosBucket
           ALLOWED_ORIGIN: !Ref AllowedOrigin
           MAX_MESSAGE_LENGTH: '1000'
+          CONNECTIONS_TABLE: !Ref ConnectionsTable
+          CONNECTIONS_USER_INDEX: userId-index
+          WEBSOCKET_API_ENDPOINT: !Sub https://${ConversationsWebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/production
       Events:
         CreateOrGetConversation:
           Type: HttpApi
@@ -246,3 +257,140 @@ Resources:
             Path: /conversations/{conversationId}/messages
             Method: POST
             Auth: { Authorizer: CognitoJwt }
+        MarkConversationAsRead:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref VehiclesApi
+            Path: /conversations/{conversationId}/read
+            Method: PATCH
+            Auth: { Authorizer: CognitoJwt }
+
+  ConnectionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ytalodias-connections-2026.2
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: connectionId
+          AttributeType: S
+        - AttributeName: userId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: connectionId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: userId-index
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+
+  ConversationsWebSocketFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src/websocketHandler.handler
+      Runtime: nodejs22.x
+      Role: !Ref ExistingLambdaRoleArn
+      Timeout: 15
+      MemorySize: 256
+      Environment:
+        Variables:
+          CONNECTIONS_TABLE: !Ref ConnectionsTable
+          CONNECTIONS_USER_INDEX: userId-index
+          COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
+          COGNITO_APP_CLIENT_ID: !Ref CognitoClientId
+
+  ConversationsWebSocketApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: motorlocal-conversations-ws
+      ProtocolType: WEBSOCKET
+      RouteSelectionExpression: $request.body.action
+
+  ConversationsWebSocketIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref ConversationsWebSocketApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ConversationsWebSocketFunction.Arn}/invocations
+
+  ConnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ConversationsWebSocketApi
+      RouteKey: $connect
+      AuthorizationType: NONE
+      Target: !Sub integrations/${ConversationsWebSocketIntegration}
+
+  DisconnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ConversationsWebSocketApi
+      RouteKey: $disconnect
+      Target: !Sub integrations/${ConversationsWebSocketIntegration}
+
+  DefaultRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ConversationsWebSocketApi
+      RouteKey: $default
+      Target: !Sub integrations/${ConversationsWebSocketIntegration}
+
+  ConversationsWebSocketDeployment:
+    Type: AWS::ApiGatewayV2::Deployment
+    DependsOn:
+      - ConnectRoute
+      - DisconnectRoute
+      - DefaultRoute
+    Properties:
+      ApiId: !Ref ConversationsWebSocketApi
+
+  ConversationsWebSocketStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref ConversationsWebSocketApi
+      StageName: production
+      DeploymentId: !Ref ConversationsWebSocketDeployment
+
+  ConversationsWebSocketInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ConversationsWebSocketFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ConversationsWebSocketApi}/*/*
+
+  ConversationsWebSocketLeastPrivilegePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: ShouldCreateWebSocketIamPolicy
+    Properties:
+      Description: Permissoes minimas para tabela de conexoes e publicacao WebSocket do MotorLocal
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - dynamodb:PutItem
+              - dynamodb:DeleteItem
+              - dynamodb:Query
+            Resource:
+              - !GetAtt ConnectionsTable.Arn
+              - !Sub ${ConnectionsTable.Arn}/index/userId-index
+          - Effect: Allow
+            Action:
+              - execute-api:ManageConnections
+            Resource:
+              - !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ConversationsWebSocketApi}/production/POST/@connections/*
+
+Outputs:
+  ConversationsWebSocketUrl:
+    Description: URL wss:// do WebSocket de conversas para VITE_CONVERSATIONS_WEBSOCKET_URL
+    Value: !Sub wss://${ConversationsWebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/production
+  ConversationsWebSocketManagementEndpoint:
+    Description: Endpoint HTTPS de gerenciamento para WEBSOCKET_API_ENDPOINT
+    Value: !Sub https://${ConversationsWebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/production
