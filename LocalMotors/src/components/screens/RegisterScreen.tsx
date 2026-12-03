@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+﻿import React, { useState, useEffect } from 'react';
 import type { ScreenType } from '../../types/vehicle';
 import { noSqlInsertUser, setActiveSession } from '../../services/noSqlAuthService';
 import { useAuth } from '../../context/AuthContext';
@@ -192,12 +192,12 @@ export const RegisterScreen: React.FC<RegisterScreenProps> = ({ onNavigate }) =>
         setActiveSession(newDoc);
         syncMockUserLogin(newDoc);
         setIsLoading(false);
-        alert(`Conta do usuário "${newDoc.name}" registrada com sucesso na coleção NoSQL!`);
+        alert(`Conta criada com sucesso! Bem-vindo(a), ${newDoc.name}.`);
         onNavigate('search');
       } catch (err) {
         console.error(err);
         setIsLoading(false);
-        alert('Erro ao registrar documento no banco NoSQL.');
+        alert('Não foi possível criar sua conta. Tente novamente.');
       }
     }
   };
